@@ -32,7 +32,7 @@ Describe 'Coordinated tools dependency updates' {
                 [regex]::Matches($content, '(?m)^\s*uses:\s*Azure/azure-verified-modules-tools/[^\s@]+@([^\s#]+)') |
                     ForEach-Object { $_.Groups[1].Value }
             )
-            $expectedCount = if ($file -eq 'pr-check.yml') { 3 } else { 2 }
+            $expectedCount = if ($file -eq 'pr-check.yml') { 4 } else { 2 }
             $toolsRefs | Should -HaveCount $expectedCount
             @($toolsRefs | Select-Object -Unique) | Should -HaveCount 1
         }
@@ -62,7 +62,7 @@ Describe 'Shared Bicep workflow entry points' {
         $release.on.push.paths | Should -Be @('avm/**')
         $release.on.ContainsKey('workflow_dispatch') | Should -BeTrue
         $prCheck.on.pull_request.ContainsKey('paths') | Should -BeFalse
-        $prCheck.on.pull_request.types | Should -Be @('opened', 'reopened', 'synchronize', 'edited', 'labeled', 'unlabeled')
+        $prCheck.on.pull_request.types | Should -Be @('opened', 'reopened', 'synchronize')
         $prCheck.on.ContainsKey('workflow_dispatch') | Should -BeTrue
         $release.name | Should -BeExactly '.Module - Release'
         $release.jobs.release.name | Should -BeExactly '${{ matrix.modulePath }}'
@@ -81,7 +81,7 @@ Describe 'Shared Bicep workflow entry points' {
         }
     }
 
-    It 'runs one module matrix and evaluates its result in one gate' {
+    It 'evaluates mutually exclusive module check routes in one gate' {
         $prCheck = Get-Content -LiteralPath (Join-Path $RepoRootPath '.github' 'workflows' 'pr-check.yml') -Raw |
             ConvertFrom-Yaml
 
@@ -89,13 +89,14 @@ Describe 'Shared Bicep workflow entry points' {
         $prCheck.jobs.check.strategy.matrix | Should -BeExactly '${{ fromJSON(needs.initialize.outputs.moduleMatrix) }}'
         $prCheck.jobs.check.with.e2eRoute | Should -BeExactly '${{ matrix.e2eRoute }}'
         $prCheck.jobs.check.with.moduleTestFilePaths | Should -BeExactly '${{ matrix.moduleTestFilePaths }}'
+        $prCheck.jobs.'check-fork'.strategy.matrix | Should -BeExactly $prCheck.jobs.check.strategy.matrix
         $prCheck.jobs.ContainsKey('required-e2e') | Should -BeFalse
         $prCheck.jobs.ContainsKey('optional-e2e') | Should -BeFalse
         $prCheck.jobs.ContainsKey('static-gate') | Should -BeFalse
         $prCheck.jobs.ContainsKey('required-e2e-gate') | Should -BeFalse
         $prCheck.jobs.'module-gate'.name | Should -BeExactly 'Report check status'
         $prCheck.jobs.'module-gate'.if | Should -BeExactly 'always()'
-        $prCheck.jobs.'module-gate'.needs | Should -Be @('initialize', 'check')
+        $prCheck.jobs.'module-gate'.needs | Should -Be @('initialize', 'check', 'check-fork')
     }
 
     It 'exposes the selected release plan in per-module jobs' {
@@ -104,6 +105,7 @@ Describe 'Shared Bicep workflow entry points' {
         $selector = $release.jobs.initialize
         $publisher = $release.jobs.release
 
+        $selector.name | Should -BeExactly 'Select pending module releases'
         $selector.uses | Should -Match '^Azure/azure-verified-modules-tools/\.github/workflows/bicep-release\.yml@'
         $selector.with.initializeOnly | Should -BeTrue
         $publisher.uses | Should -Match '^Azure/azure-verified-modules-tools/\.github/workflows/bicep-module-runtime-release\.yml@'
@@ -155,19 +157,52 @@ Describe 'Registry-owned child module publishing approvals' {
 }
 
 Describe 'Module workflow entrypoints' {
-    It 'keeps dedicated workflows only for reserved modules' {
-        $reserved = (Get-Content -LiteralPath (Join-Path $RepoRootPath '.reserved-test-subscriptions.json') -Raw |
-                ConvertFrom-Json -AsHashtable).Keys | ForEach-Object { "$($_.Replace('/', '.')).yml" }
+    It 'does not leave per-module entrypoints or Azure Local validation wrappers' {
         $workflowRoot = Join-Path $RepoRootPath '.github' 'workflows'
-        $entrypoints = @(Get-ChildItem -LiteralPath $workflowRoot -File |
-                Where-Object { $_.Name -match '^avm\.(res|ptn|utl)\..+\.yml$' } |
-                ForEach-Object Name)
+        @(Get-ChildItem -LiteralPath $workflowRoot -File | Where-Object {
+                $_.Name -match '^avm\.(res|ptn|utl|template\.hci|template\.module)\..+\.yml$'
+            }) | Should -BeNullOrEmpty
+    }
 
-        @($entrypoints | Sort-Object) | Should -Be @($reserved | Sort-Object)
-        @(Get-ChildItem -LiteralPath $workflowRoot -File -Filter 'avm.template.module*.yml') | Should -BeNullOrEmpty
-        foreach ($file in $entrypoints) {
-            $workflow = Get-Content -LiteralPath (Join-Path $workflowRoot $file) -Raw | ConvertFrom-Yaml
-            $workflow.jobs.'call-workflow-passing-data'.uses | Should -Be './.github/workflows/avm.template.hci.module.yml'
+    It 'routes only selected Azure Local E2E jobs through the pinned shared runtime' {
+        $prCheck = Get-Content -LiteralPath (Join-Path $RepoRootPath '.github' 'workflows' 'pr-check.yml') -Raw |
+            ConvertFrom-Yaml
+        $step = $prCheck.jobs.initialize.steps | Where-Object id -EQ route
+        $prCheck.jobs.initialize.outputs.moduleMatrix | Should -Match 'steps\.route\.outputs\.moduleMatrix'
+        $prCheck.jobs.'check-fork'.with.e2eRoute | Should -BeExactly '${{ matrix.e2eRoute }}'
+
+        $reserved = Get-Content -LiteralPath (Join-Path $RepoRootPath '.reserved-test-subscriptions.json') -Raw |
+            ConvertFrom-Json -AsHashtable
+        $azureLocal = @($reserved.Keys | Where-Object { $reserved[$_] -ceq 'Azure Local' })
+        $azureLocal | Should -Contain 'avm/res/hybrid-container-service/provisioned-cluster-instance'
+        $native = 'avm/res/data-factory/factory'
+        $static = 'avm/res/azure-stack-hci/cluster'
+        $matrix = @{ include = @(
+                foreach ($path in @($azureLocal) + $native) {
+                    @{ modulePath = $path; e2eRoute = 'native'; moduleTestFilePaths = '[{"name":"defaults"}]' }
+                }
+                @{ modulePath = $static; e2eRoute = 'none'; moduleTestFilePaths = '[]' }
+            ) }
+        $names = @('GITHUB_WORKSPACE', 'GITHUB_OUTPUT', 'MODULE_MATRIX')
+        $saved = @{}
+        foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+        try {
+            $env:GITHUB_WORKSPACE = $RepoRootPath
+            $env:GITHUB_OUTPUT = Join-Path $TestDrive 'routes.txt'
+            $env:MODULE_MATRIX = ConvertTo-Json -InputObject $matrix -Depth 10 -Compress
+            & ([scriptblock]::Create($step.run))
+            $routed = (Get-Content -LiteralPath $env:GITHUB_OUTPUT -Raw) -replace '^moduleMatrix=' |
+                ConvertFrom-Json -AsHashtable
+            @($routed.include | Where-Object e2eRoute -CEQ 'azure-local' | ForEach-Object modulePath | Sort-Object) |
+                Should -Be @($azureLocal | Sort-Object)
+            ($routed.include | Where-Object e2eRoute -CEQ 'native').modulePath | Should -BeExactly $native
+            $skipped = $routed.include | Where-Object e2eRoute -CEQ 'none'
+            $skipped.modulePath | Should -BeExactly $static
+            $skipped.moduleTestFilePaths | Should -BeExactly '[]'
+            @($routed.include | Where-Object e2eRoute -CNE 'none' | ForEach-Object moduleTestFilePaths | Select-Object -Unique) |
+                Should -Be @('[{"name":"defaults"}]')
+        } finally {
+            foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
         }
     }
 }
